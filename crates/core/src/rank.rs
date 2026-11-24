@@ -7,6 +7,46 @@ use crate::model::{Post, State, Thread};
 use crate::text;
 use std::collections::HashMap;
 
+/// Words that say nothing about a topic: they never count towards "most of the query".
+const FILLER: [&str; 20] = ["a", "an", "the", "of", "for", "in", "on", "to", "with", "and", "is", "are", "my", "how", "what", "why", "does", "do", "it", "vs"];
+
+/// The query's terms that carry its topic, with plurals cut to a crude stem (the cache's own search matches word
+/// stems, so a check made here must not be stricter than the search that found the text).
+pub fn key_terms(terms: &[String]) -> Vec<String> {
+    let stem = |t: &str| match t {
+        t if t.contains(' ') || t.chars().any(|c| c.is_ascii_digit()) => t.to_owned(),
+        t if t.len() > 4 && t.ends_with("es") => t[..t.len() - 2].to_owned(),
+        t if t.len() > 3 && t.ends_with('s') => t[..t.len() - 1].to_owned(),
+        t => t.to_owned(),
+    };
+    // Punctuation stuck to a word ("whine?", "leases,") is dropped: the cache's search ignores it, so must this.
+    // A word that is mostly punctuation ("c++", "c#") is kept whole: cut to one letter it would match every word.
+    let bare = |t: &String| {
+        let trimmed = t.trim_matches(|c: char| !c.is_alphanumeric());
+        if trimmed.chars().count() < 2 { t.clone() } else { trimmed.to_owned() }
+    };
+    let words: Vec<String> = terms.iter().map(bare).filter(|t| !t.is_empty()).collect();
+    let key: Vec<String> = words.iter().filter(|t| !FILLER.contains(&t.as_str())).map(|t| stem(t)).collect();
+    if key.is_empty() { words } else { key }
+}
+
+/// Which key terms (by index) appear in `text`.
+pub fn covered(text: &str, key: &[String]) -> Vec<usize> {
+    let lower = text.to_lowercase();
+    key.iter().enumerate().filter(|(_, t)| count(&lower, t) > 0).map(|(i, _)| i).collect()
+}
+
+/// How many distinct key terms a text must contain to be about the query: two thirds, rounded up.
+pub fn needed(key: &[String]) -> usize {
+    (key.len() * 2).div_ceil(3).max(1)
+}
+
+/// The looser floor for search results: half the key terms, rounded up. A search is a question with many words,
+/// and a thread that answers it rarely repeats all of them; a thread that shares one common word does not count.
+pub fn needed_for_search(key: &[String]) -> usize {
+    key.len().div_ceil(2).max(1)
+}
+
 /// Occurrences of `needle` in `hay` that start at a word boundary. Both must already be lower-case.
 /// Prefix matching stands in for stemming: "undervolt" finds "undervolting", "ram" does not find "program".
 pub fn count(hay: &str, needle: &str) -> usize {
@@ -240,6 +280,18 @@ mod tests {
 
     fn terms(q: &str) -> Vec<String> {
         text::terms(q)
+    }
+
+    #[test]
+    fn key_terms_drop_filler_and_floors_need_most_of_them() {
+        let key = key_terms(&terms("how to fix the coil whines on 9070 cards"));
+        assert_eq!(key, ["fix", "coil", "whin", "9070", "card"]);
+        assert_eq!(covered("Coil whine on my 9070 XT", &key), [1, 2, 3]);
+        assert_eq!((needed(&key), needed_for_search(&key)), (4, 3));
+        assert_eq!(key_terms(&terms("how to")), ["how", "to"], "all filler: keep the words rather than nothing");
+        assert_eq!(key_terms(&terms("sapphire, coil whine?")), ["sapphire", "coil", "whine"], "punctuation is not part of a word");
+        assert_eq!(key_terms(&terms("rx-9070 c++")), ["rx-9070", "c++"], "inner punctuation stays, and a one-letter word keeps its marks");
+        assert_eq!(key_terms(&terms("\"coil whine?\" fix")), ["coil whine", "fix"], "a phrase loses its trailing mark too");
     }
 
     fn cand(p: Post) -> Candidate {

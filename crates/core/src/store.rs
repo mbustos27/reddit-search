@@ -24,6 +24,24 @@ const SUBREDDIT_TABLE: &str = "CREATE TABLE subreddit(key TEXT PRIMARY KEY, name
 /// A booked request whose answer never came stays at status -1 and still counts.
 const LEDGER_COLUMNS: &str = "ALTER TABLE request_log ADD COLUMN at_ms INTEGER; CREATE INDEX request_log_at_ms ON request_log(at_ms);";
 
+/// Text searches the archive timed out on, per subreddit, so later runs stop paying to learn it again.
+/// Added without a schema version: older builds never read it, and it only ever holds names and dates.
+/// `window_days` is the date window that timed out; NULL means no window at all.
+/// `search_worked` holds the date windows (days) a text search answered in, so a later run starts from a width that
+/// worked instead of giving up on text search. Same rules: no schema version, names and dates only.
+const SEARCH_TIMEOUT_TABLE: &str = "CREATE TABLE IF NOT EXISTS search_timeout(key TEXT NOT NULL, at INTEGER NOT NULL, window_days INTEGER); CREATE INDEX IF NOT EXISTS search_timeout_key ON search_timeout(key, at);
+  CREATE TABLE IF NOT EXISTS search_worked(key TEXT NOT NULL, at INTEGER NOT NULL, window_days INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS search_worked_key ON search_worked(key, at);";
+
+/// What recent runs learned about text searches in one subreddit.
+#[derive(Debug, PartialEq)]
+pub struct SlowSearch {
+    pub timeouts: u32,
+    /// The narrowest date window (days) that still timed out; `None` when only searches without a window did.
+    pub narrowest_failed_days: Option<i64>,
+    /// The widest date window (days) a text search answered in over the same period, if any.
+    pub widest_worked_days: Option<i64>,
+}
+
 /// The machine-wide pacing rules a booking follows.
 #[derive(Debug, Clone, Copy)]
 pub struct Pacing {
@@ -156,6 +174,7 @@ impl Store {
                 // A cache from a newer build is refused, never rewritten.
                 return Err(rusqlite::Error::InvalidParameterName(format!("cache schema version {version}, this build understands {SCHEMA_VERSION}")));
             }
+            tx.execute_batch(SEARCH_TIMEOUT_TABLE)?;
             tx.commit()?;
         }
         Ok(Store { db })
@@ -287,6 +306,33 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Remembers that a text search in this subreddit timed out with this date window (`None`: no window).
+    pub fn record_search_timeout(&self, subreddit: &str, now: i64, window_days: Option<i64>) -> Result<()> {
+        self.db.execute("INSERT INTO search_timeout VALUES (?1, ?2, ?3)", params![subreddit.to_lowercase(), now, window_days])?;
+        Ok(())
+    }
+
+    /// Remembers that a text search in this subreddit answered over a window this many days wide.
+    pub fn record_search_worked(&self, subreddit: &str, now: i64, window_days: i64) -> Result<()> {
+        self.db.execute("INSERT INTO search_worked VALUES (?1, ?2, ?3)", params![subreddit.to_lowercase(), now, window_days])?;
+        Ok(())
+    }
+
+    /// Timeouts recorded for this subreddit since `since`, if any, with the widest window that answered since then.
+    pub fn slow_search(&self, subreddit: &str, since: i64) -> Result<Option<SlowSearch>> {
+        let key = subreddit.to_lowercase();
+        let (n, narrowest): (u32, Option<i64>) =
+            self.db.query_row("SELECT count(*), min(window_days) FROM search_timeout WHERE key = ?1 AND at >= ?2", params![key, since], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let widest: Option<i64> =
+            self.db.query_row("SELECT max(window_days) FROM search_worked WHERE key = ?1 AND at >= ?2", params![key, since], |r| r.get(0))?;
+        Ok(Some(SlowSearch { timeouts: n, narrowest_failed_days: narrowest, widest_worked_days: widest }))
     }
 
     /// A remembered answer: `Some(None)` is a remembered "no such subreddit". A found subreddit is trusted back to
@@ -446,6 +492,8 @@ impl Store {
         self.db.execute("DELETE FROM more_stub WHERE post_id IN (SELECT id FROM post WHERE fetched_at < ?1)", [cutoff])?;
         let n = self.db.execute("DELETE FROM post WHERE fetched_at < ?1", [cutoff])?;
         self.db.execute("DELETE FROM request_log WHERE at < ?1", [cutoff])?;
+        self.db.execute("DELETE FROM search_timeout WHERE at < ?1", [cutoff])?;
+        self.db.execute("DELETE FROM search_worked WHERE at < ?1", [cutoff])?;
         tx.commit()?;
         Ok(n)
     }
@@ -905,6 +953,29 @@ pub(crate) mod tests {
         drop(s);
         drop(Store::open(&path).unwrap());
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn search_timeouts_are_remembered_per_subreddit_and_age_out() {
+        let mut s = Store::memory().unwrap();
+        assert_eq!(s.slow_search("Accounting", 0).unwrap(), None);
+        let slow = |timeouts, narrowest, widest| Some(SlowSearch { timeouts, narrowest_failed_days: narrowest, widest_worked_days: widest });
+        s.record_search_timeout("Accounting", 100, None).unwrap();
+        assert_eq!(s.slow_search("accounting", 0).unwrap(), slow(1, None, None));
+        s.record_search_timeout("accounting", 200, Some(180)).unwrap();
+        s.record_search_timeout("ACCOUNTING", 300, Some(21)).unwrap();
+        assert_eq!(s.slow_search("Accounting", 0).unwrap(), slow(3, Some(21), None));
+        assert_eq!(s.slow_search("Accounting", 250).unwrap(), slow(1, Some(21), None), "only recent ones");
+        s.record_search_worked("accounting", 210, 45).unwrap();
+        s.record_search_worked("Accounting", 310, 14).unwrap();
+        s.record_search_worked("CPA", 310, 90).unwrap();
+        assert_eq!(s.slow_search("Accounting", 0).unwrap(), slow(3, Some(21), Some(45)), "the widest window that answered");
+        assert_eq!(s.slow_search("Accounting", 250).unwrap(), slow(1, Some(21), Some(14)), "only recent ones");
+        assert_eq!(s.slow_search("CPA", 0).unwrap(), None, "answers alone are not a slow subreddit");
+        s.purge_before(1000).unwrap();
+        assert_eq!(s.slow_search("Accounting", 0).unwrap(), None);
+        s.record_search_timeout("Accounting", 2000, Some(30)).unwrap();
+        assert_eq!(s.slow_search("Accounting", 0).unwrap(), slow(1, Some(30), None), "purged answers are gone too");
     }
 
     #[test]

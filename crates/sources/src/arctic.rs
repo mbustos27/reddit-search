@@ -162,6 +162,16 @@ impl<T: Transport, C: Clock> Arctic<T, C> {
         self.ledger.as_ref().and_then(|l| l.budget(self.clock.now_ms()))
     }
 
+    /// The transport, so a caller's tests can see what was asked for.
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    /// The clock, so a caller's tests can see what was waited.
+    pub fn clock(&self) -> &C {
+        &self.clock
+    }
+
     pub fn now_ms(&self) -> u64 {
         self.clock.now_ms()
     }
@@ -172,9 +182,21 @@ impl<T: Transport, C: Clock> Arctic<T, C> {
         self.timeout_retry_left.set(false);
     }
 
-    /// The calm pause before a narrower retry of a query the archive timed out on.
-    pub fn pause_after_timeout(&self) {
-        self.clock.sleep_ms(TIMEOUT_PAUSE_MS);
+    /// Milliseconds since the archive last answered this client, if it has.
+    pub fn ms_since_answer(&self) -> Option<u64> {
+        self.last_ms.get().map(|last| self.clock.now_ms().saturating_sub(last))
+    }
+
+    /// Waits until at least `ms` have passed since the archive last answered this client (no wait before the first
+    /// request). The archive throttles heavy searches sent close together: on 2026-11-24 a text search sent 2 s after
+    /// one that took 4 s got "Timeout. Maybe slow down a bit" in under a second, and the same search 20 s later answered.
+    pub fn cool_down(&self, ms: u64) {
+        if let Some(last) = self.last_ms.get() {
+            let since = self.clock.now_ms().saturating_sub(last);
+            if since < ms {
+                self.clock.sleep_ms(ms - since);
+            }
+        }
     }
 
     /// Seconds from now until `at_ms`, rounded up.
@@ -305,7 +327,12 @@ impl<T: Transport, C: Clock> Arctic<T, C> {
         }
         let mut p = vec![("subreddit", q.subreddit.to_owned()), ("limit", q.limit.clamp(1, 100).to_string()), ("sort", "desc".to_owned())];
         if !q.text.is_empty() {
-            p.push((if text_key == "body" { "body" } else { "query" }, q.text.to_owned()));
+            let key = match text_key {
+                "body" => "body",
+                "title" => "title",
+                _ => "query",
+            };
+            p.push((key, q.text.to_owned()));
         }
         for (key, value) in [("after", q.after), ("before", q.before)] {
             if let Some(v) = value {
@@ -323,6 +350,12 @@ impl<T: Transport, C: Clock> Arctic<T, C> {
     /// The same, sent once with no retry of any kind: for a retry the caller already chose to make.
     pub fn search_posts_once(&self, q: &Query) -> Result<Vec<Post>, Error> {
         Ok(self.get_once("posts/search", &Self::search_params(q, "query")?)?.iter().filter_map(model::parse_post).collect())
+    }
+
+    /// Posts whose title alone matches, sent once with no retry. On a busy subreddit the archive often answers this
+    /// over a window where the title-and-text search times out (checked on r/pokemoncardcollectors, 2026-11-24).
+    pub fn search_titles_once(&self, q: &Query) -> Result<Vec<Post>, Error> {
+        Ok(self.get_once("posts/search", &Self::search_params(q, "title")?)?.iter().filter_map(model::parse_post).collect())
     }
 
     /// Comments in one subreddit whose body matches, newest first.
@@ -405,8 +438,13 @@ mod tests {
         assert_eq!(comments.len(), 3);
         assert_eq!(comments[0].post_id, "1xsjnud");
         assert!(a.transport.calls.borrow()[1].contains("&body=%22coil"));
+        assert_eq!(a.search_titles_once(&q).unwrap().len(), 3);
+        assert_eq!(
+            a.transport.calls.borrow()[2],
+            format!("{BASE}/api/posts/search?subreddit=AMDHelp&limit=3&sort=desc&title=%22coil%20whine%22%20%26%20more&after=2026-08-01")
+        );
         assert!(matches!(a.search_posts(&Query { text: "x", limit: 5, ..Query::default() }), Err(Error::Unsupported(_))));
-        assert_eq!(a.transport.calls.borrow().len(), 2, "an unsupported search sends nothing");
+        assert_eq!(a.transport.calls.borrow().len(), 3, "an unsupported search sends nothing");
     }
 
     #[test]

@@ -159,6 +159,43 @@ static GROUPS: &[Group] = &[
     },
     Group { kind: Kind::Specific, words: &["handheld", "handhelds", "retroid", "anbernic", "ayn", "odin", "thor"], subs: &["SBCGaming"] },
     Group { kind: Kind::Specific, words: &["nintendo", "joycon", "joy-con", "switch 2", "nintendo switch"], subs: &["NintendoSwitch"] },
+    // Outside tech and games. Triggers are words that rarely mean anything else in a PC or game question:
+    // "budget", "engine", "leak", "resume", "legal", "bench" and "code" are left out on purpose.
+    Group { kind: Kind::Specific, words: &["accounting", "accountant", "accountancy", "cpa", "gaap", "ifrs", "bookkeeping"], subs: &["Accounting", "CPA"] },
+    Group {
+        kind: Kind::Specific,
+        words: &["personal finance", "personalfinance", "401k", "roth", "credit score", "credit card", "mortgage", "retirement"],
+        subs: &["personalfinance"],
+    },
+    Group { kind: Kind::Specific, words: &["sourdough", "bread"], subs: &["Breadit"] },
+    Group { kind: Kind::Specific, words: &["cooking", "recipe", "culinary", "baking", "sourdough"], subs: &["Cooking", "AskCulinary"] },
+    Group {
+        kind: Kind::Specific,
+        words: &["car", "vehicle", "sedan", "suv", "mechanic", "brake", "brakes", "alternator", "transmission", "check engine", "oil change", "tire"],
+        subs: &["MechanicAdvice", "cars"],
+    },
+    Group {
+        kind: Kind::Specific,
+        words: &["drywall", "plumbing", "faucet", "toilet", "renovation", "remodel", "flooring", "grout", "home improvement", "water heater", "hvac"],
+        subs: &["HomeImprovement", "DIY"],
+    },
+    Group {
+        kind: Kind::Specific,
+        words: &["fitness", "workout", "gym", "lifting", "deadlift", "squat", "bench press", "cardio", "hypertrophy"],
+        subs: &["Fitness"],
+    },
+    Group { kind: Kind::Specific, words: &["lawyer", "attorney", "lawsuit", "sue", "landlord", "tenant", "eviction"], subs: &["legaladvice"] },
+    Group {
+        kind: Kind::Specific,
+        words: &["career", "careers", "salary", "layoff", "laid off", "job hunt", "job search", "job offer"],
+        subs: &["careerguidance", "jobs"],
+    },
+    Group { kind: Kind::Specific, words: &["college", "university", "freshman", "dorm", "semester", "professor", "gpa"], subs: &["college"] },
+    Group {
+        kind: Kind::Specific,
+        words: &["programming", "programmer", "coding", "python", "javascript", "typescript", "leetcode"],
+        subs: &["learnprogramming"],
+    },
     Group { kind: Kind::General, words: &["pc gaming", "pcgaming", "stutter", "stuttering", "fps", "steam", "frametime"], subs: &["pcgaming", "pcmasterrace"] },
     GENERAL_PC,
 ];
@@ -283,8 +320,50 @@ mod tests {
 
     #[test]
     fn unrelated_topics_get_nothing() {
-        assert!(for_topic("sourdough starter", 10).is_empty());
+        assert!(for_topic("knitting patterns", 10).is_empty());
+        assert!(for_topic("zebra crossing", 10).is_empty());
         assert!(for_topic("", 10).is_empty());
+    }
+
+    #[test]
+    fn topics_outside_tech_find_their_subreddits() {
+        assert_eq!(names("intermediate accounting leases exam", 6), ["Accounting", "CPA"]);
+        assert_eq!(names("sourdough starter", 6), ["Breadit", "Cooking", "AskCulinary"]);
+        assert_eq!(names("Roth IRA vs 401k", 6), ["personalfinance"]);
+        assert_eq!(names("squeaky brakes on my car", 6), ["MechanicAdvice", "cars"]);
+        assert_eq!(names("drywall patch", 6), ["HomeImprovement", "DIY"]);
+        assert_eq!(names("deadlift form", 6), ["Fitness"]);
+        assert_eq!(names("landlord kept deposit", 6), ["legaladvice"]);
+        assert_eq!(names("career change at 30", 6), ["careerguidance", "jobs"]);
+        assert_eq!(names("college dorm essentials", 6), ["college"]);
+        assert_eq!(names("learning python", 6), ["learnprogramming"]);
+    }
+
+    #[test]
+    fn the_new_groups_stay_out_of_pc_and_game_questions() {
+        // Words that mean something else in a PC question must not bring in an unrelated subreddit.
+        for topic in [
+            "budget gpu",
+            "wallpaper engine cpu",
+            "memory leak",
+            "resume from sleep",
+            "is emulation legal",
+            "cinebench score",
+            "error code 43",
+            "print job stuck",
+            "cron job windows",
+            "technical debt",
+            "interview gpu question",
+        ] {
+            let got = names(topic, 20);
+            for n in ["personalfinance", "MechanicAdvice", "cars", "HomeImprovement", "legaladvice", "careerguidance", "Fitness", "learnprogramming"] {
+                assert!(!got.contains(&n), "{topic}: {got:?}");
+            }
+        }
+        // A topic that is both keeps the specific group first and the PC fallback after it.
+        let got = names("accounting laptop", 8);
+        let at = |n: &str| got.iter().position(|g| *g == n).unwrap_or_else(|| panic!("{n} missing from {got:?}"));
+        assert!(at("Accounting") < at("buildapc") && at("SuggestALaptop") < at("buildapc"), "{got:?}");
     }
 
     #[test]
