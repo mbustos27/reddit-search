@@ -172,6 +172,7 @@ pub fn respond<T: Transport, C: Clock>(ctx: &mut Ctx<T, C>, port: u16, method: &
                 nsfw: false,
                 explain: false,
                 json: true,
+                max_time_s: 0,
             };
             match run::search(ctx, &args) {
                 Ok(body) => Reply { status: 200, content_type: "application/json; charset=utf-8", body },

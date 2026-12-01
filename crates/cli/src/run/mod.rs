@@ -14,7 +14,7 @@ mod thread;
 
 pub use cache::{cache_check, cache_forget, cache_purge, cache_stats};
 pub use info::{cite, doctor, sources, verify_quote};
-pub use search::{SearchArgs, search};
+pub use search::{DEFAULT_MAX_TIME_S, SearchArgs, search};
 pub use subs::{SubsArgs, subs};
 pub use thread::{ThreadArgs, resolve, thread};
 
@@ -56,7 +56,9 @@ impl From<Error> for Fail {
     fn from(e: Error) -> Fail {
         let (code, retry) = match &e {
             Error::NotFound(_) => (3, None),
-            Error::RateLimited { retry_after_s } | Error::Busy { retry_after_s } => (5, Some(*retry_after_s)),
+            Error::RateLimited { retry_after_s } | Error::Busy { retry_after_s } | Error::Throttled { retry_after_s } | Error::Held { retry_after_s } => {
+                (5, Some(*retry_after_s))
+            }
             Error::Unsupported(_) => (2, None),
             Error::Refused(_) | Error::TooBroad(_) | Error::Unavailable(_) => (6, None),
         };

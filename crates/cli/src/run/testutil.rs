@@ -50,6 +50,7 @@ pub(crate) fn sargs(query: &str, subs: &[&str]) -> SearchArgs {
         nsfw: false,
         explain: false,
         json: false,
+        max_time_s: crate::run::DEFAULT_MAX_TIME_S,
     }
 }
 

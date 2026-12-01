@@ -29,8 +29,29 @@ const LEDGER_COLUMNS: &str = "ALTER TABLE request_log ADD COLUMN at_ms INTEGER; 
 /// `window_days` is the date window that timed out; NULL means no window at all.
 /// `search_worked` holds the date windows (days) a text search answered in, so a later run starts from a width that
 /// worked instead of giving up on text search. Same rules: no schema version, names and dates only.
+///
+/// `search_slow` replaces `search_timeout` (0.5): up to 0.4 every "Timeout" answer was written there, but most were
+/// the archive's throttle, refused in under a second, which says nothing about the window. Only a timeout the
+/// archive took seconds to reach is written now; the old table is left in place and no longer read.
+///
+/// `search_slice` remembers which date ranges a text search already covered (0.5), so a search that ran out of time
+/// can be run again and continue where it stopped instead of asking for the same ranges again. Post ids and times
+/// only; the posts themselves are in `post` like any other.
 const SEARCH_TIMEOUT_TABLE: &str = "CREATE TABLE IF NOT EXISTS search_timeout(key TEXT NOT NULL, at INTEGER NOT NULL, window_days INTEGER); CREATE INDEX IF NOT EXISTS search_timeout_key ON search_timeout(key, at);
-  CREATE TABLE IF NOT EXISTS search_worked(key TEXT NOT NULL, at INTEGER NOT NULL, window_days INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS search_worked_key ON search_worked(key, at);";
+  CREATE TABLE IF NOT EXISTS search_worked(key TEXT NOT NULL, at INTEGER NOT NULL, window_days INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS search_worked_key ON search_worked(key, at);
+  CREATE TABLE IF NOT EXISTS search_slow(key TEXT NOT NULL, at INTEGER NOT NULL, window_days INTEGER); CREATE INDEX IF NOT EXISTS search_slow_key ON search_slow(key, at);
+  CREATE TABLE IF NOT EXISTS search_slice(key TEXT NOT NULL, query TEXT NOT NULL, after INTEGER NOT NULL, before INTEGER NOT NULL, page_full INTEGER NOT NULL,
+    ids TEXT NOT NULL, at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS search_slice_key ON search_slice(key, query, at);";
+
+/// A date range whose text search answered: posts created in `[after, before)` matching the query. With `page_full`
+/// the archive sent a full page, newest first, so only `[oldest of ids, before)` was seen.
+#[derive(Debug, PartialEq, Clone)]
+pub struct Slice {
+    pub after: i64,
+    pub before: i64,
+    pub page_full: bool,
+    pub ids: Vec<String>,
+}
 
 /// What recent runs learned about text searches in one subreddit.
 #[derive(Debug, PartialEq)]
@@ -61,6 +82,9 @@ pub enum Booking {
     Blocked { until_ms: u64 },
     /// Not booked, nothing recorded: the earliest free slot is further away than the caller will wait.
     Busy { free_at_ms: u64 },
+    /// Not booked, nothing recorded: another process's text search is at the archive and holds the search lane at
+    /// most until then. Ask again shortly; it usually settles long before.
+    Queued { until_ms: u64 },
 }
 
 /// The machine-wide budget as of one moment.
@@ -310,7 +334,7 @@ impl Store {
 
     /// Remembers that a text search in this subreddit timed out with this date window (`None`: no window).
     pub fn record_search_timeout(&self, subreddit: &str, now: i64, window_days: Option<i64>) -> Result<()> {
-        self.db.execute("INSERT INTO search_timeout VALUES (?1, ?2, ?3)", params![subreddit.to_lowercase(), now, window_days])?;
+        self.db.execute("INSERT INTO search_slow VALUES (?1, ?2, ?3)", params![subreddit.to_lowercase(), now, window_days])?;
         Ok(())
     }
 
@@ -324,7 +348,7 @@ impl Store {
     pub fn slow_search(&self, subreddit: &str, since: i64) -> Result<Option<SlowSearch>> {
         let key = subreddit.to_lowercase();
         let (n, narrowest): (u32, Option<i64>) =
-            self.db.query_row("SELECT count(*), min(window_days) FROM search_timeout WHERE key = ?1 AND at >= ?2", params![key, since], |r| {
+            self.db.query_row("SELECT count(*), min(window_days) FROM search_slow WHERE key = ?1 AND at >= ?2", params![key, since], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
         if n == 0 {
@@ -333,6 +357,27 @@ impl Store {
         let widest: Option<i64> =
             self.db.query_row("SELECT max(window_days) FROM search_worked WHERE key = ?1 AND at >= ?2", params![key, since], |r| r.get(0))?;
         Ok(Some(SlowSearch { timeouts: n, narrowest_failed_days: narrowest, widest_worked_days: widest }))
+    }
+
+    /// Remembers that the text search for `query` in this subreddit answered over a date range.
+    pub fn save_slice(&self, subreddit: &str, query: &str, slice: &Slice, now: i64) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO search_slice VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![subreddit.to_lowercase(), query.trim(), slice.after, slice.before, slice.page_full, slice.ids.join(","), now],
+        )?;
+        Ok(())
+    }
+
+    /// Ranges the text search for `query` in this subreddit answered since `since`, newest range first.
+    pub fn slices(&self, subreddit: &str, query: &str, since: i64) -> Result<Vec<Slice>> {
+        let mut st = self
+            .db
+            .prepare("SELECT after, before, page_full, ids FROM search_slice WHERE key = ?1 AND query = ?2 AND at >= ?3 ORDER BY before DESC, after ASC")?;
+        let rows = st.query_map(params![subreddit.to_lowercase(), query.trim(), since], |r| {
+            let ids: String = r.get(3)?;
+            Ok(Slice { after: r.get(0)?, before: r.get(1)?, page_full: r.get(2)?, ids: ids.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect() })
+        })?;
+        rows.collect()
     }
 
     /// A remembered answer: `Some(None)` is a remembered "no such subreddit". A found subreddit is trusted back to
@@ -494,6 +539,8 @@ impl Store {
         self.db.execute("DELETE FROM request_log WHERE at < ?1", [cutoff])?;
         self.db.execute("DELETE FROM search_timeout WHERE at < ?1", [cutoff])?;
         self.db.execute("DELETE FROM search_worked WHERE at < ?1", [cutoff])?;
+        self.db.execute("DELETE FROM search_slow WHERE at < ?1", [cutoff])?;
+        self.db.execute("DELETE FROM search_slice WHERE at < ?1", [cutoff])?;
         tx.commit()?;
         Ok(n)
     }
@@ -522,10 +569,36 @@ impl Store {
     /// The same, reading the clock only once the write lock is held: a process that waited for the lock must not
     /// book from the moment it started waiting, or its slot would sit closer than the gap to the next one.
     pub fn book_request_with(&self, clock: &dyn Fn() -> u64, source: &str, endpoint: &str, pacing: Pacing, max_wait_ms: u64) -> Result<Booking> {
+        self.book(clock, source, endpoint, pacing, max_wait_ms, None)
+    }
+
+    /// Books a heavy request (a text search) in the machine-wide search lane as well as the ordinary pace: no two
+    /// rdt processes have a text search at the archive at once, and none starts before the lane's free moment (the
+    /// cool-down after the last search, or a throttle's hold). While another process's search is in flight nothing
+    /// is booked and the caller is told to ask again (`Queued`). `in_flight_ms` is how long this search may hold the
+    /// lane if its answer is never settled (a process killed mid-request).
+    pub fn book_search_with(
+        &self,
+        clock: &dyn Fn() -> u64,
+        source: &str,
+        endpoint: &str,
+        pacing: Pacing,
+        max_wait_ms: u64,
+        in_flight_ms: u64,
+    ) -> Result<Booking> {
+        self.book(clock, source, endpoint, pacing, max_wait_ms, Some(in_flight_ms))
+    }
+
+    fn book(&self, clock: &dyn Fn() -> u64, source: &str, endpoint: &str, pacing: Pacing, max_wait_ms: u64, search: Option<u64>) -> Result<Booking> {
         let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
         let now_ms = clock();
         if let Some(until) = self.blocked_until(now_ms)? {
             return Ok(Booking::Blocked { until_ms: until });
+        }
+        if search.is_some()
+            && let Some((_, until)) = self.search_in_flight(now_ms)?
+        {
+            return Ok(Booking::Queued { until_ms: until });
         }
         let last: Option<i64> = tx.query_row("SELECT max(at_ms) FROM request_log", [], |r| r.get(0))?;
         let nth: Option<i64> = tx
@@ -540,6 +613,9 @@ impl Store {
         if let Some(nth) = nth {
             slot = slot.max((nth.max(0) as u64).saturating_add(pacing.window_ms));
         }
+        if search.is_some() {
+            slot = slot.max(self.search_free_at()?);
+        }
         if slot - now_ms > max_wait_ms {
             return Ok(Booking::Busy { free_at_ms: slot });
         }
@@ -548,6 +624,9 @@ impl Store {
             params![(slot / 1000) as i64, source, endpoint, slot as i64],
         )?;
         let id = tx.last_insert_rowid();
+        if let Some(in_flight_ms) = search {
+            set_meta(&tx, "archive_search_in_flight", &format!("{id} {}", slot.saturating_add(in_flight_ms)))?;
+        }
         tx.commit()?;
         Ok(Booking::Slot { id, send_at_ms: slot })
     }
@@ -556,6 +635,58 @@ impl Store {
     pub fn settle_request(&self, id: i64, status: u16) -> Result<()> {
         self.db.execute("UPDATE request_log SET status = ?1 WHERE rowid = ?2", params![status, id])?;
         Ok(())
+    }
+
+    /// A heavy search booked in the lane and not settled yet: (its request id, when its hold on the lane lapses).
+    pub fn search_in_flight(&self, now_ms: u64) -> Result<Option<(i64, u64)>> {
+        let v = get_meta(&self.db, "archive_search_in_flight")?;
+        Ok(v.and_then(|v| {
+            let (id, until) = v.split_once(' ')?;
+            Some((id.parse().ok()?, until.parse::<u64>().ok()?))
+        })
+        .filter(|&(_, until)| until > now_ms))
+    }
+
+    /// The earliest moment the next heavy search may be sent, machine-wide (0: any time).
+    pub fn search_free_at(&self) -> Result<u64> {
+        Ok(get_meta(&self.db, "archive_search_free_at_ms")?.and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
+    /// Settles a heavy search: it leaves the lane, and the next one waits until `free_at_ms` at least. A later
+    /// answer never shortens a hold another process set (a throttle's), except that a search that answered clears
+    /// the throttle streak.
+    pub fn search_done(&self, id: i64, free_at_ms: u64) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        if get_meta(&tx, "archive_search_in_flight")?.is_some_and(|v| v.split_once(' ').is_some_and(|(owner, _)| owner == id.to_string())) {
+            tx.execute("DELETE FROM meta WHERE key = 'archive_search_in_flight'", [])?;
+        }
+        tx.execute(
+            "INSERT INTO meta VALUES ('archive_search_free_at_ms', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = CAST(max(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)",
+            [free_at_ms.to_string()],
+        )?;
+        tx.commit()
+    }
+
+    /// Throttles the archive gave this machine's heavy searches in a row: `bump` counts one more and returns the new
+    /// count; otherwise a search answered and the count starts again from 0. A count whose last throttle is more than
+    /// `fade_ms` before `now_ms` has faded: the next throttle is the first again.
+    pub fn throttle_streak(&self, bump: bool, now_ms: u64, fade_ms: u64) -> Result<u32> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)?;
+        let n: u32 = if bump {
+            let (n, at) = get_meta(&tx, "archive_throttle_streak")?
+                .and_then(|v| {
+                    let (n, at) = v.split_once(' ')?;
+                    Some((n.parse::<u32>().ok()?, at.parse::<u64>().ok()?))
+                })
+                .unwrap_or((0, 0));
+            if now_ms.saturating_sub(at) > fade_ms { 1 } else { n.saturating_add(1) }
+        } else {
+            0
+        };
+        set_meta(&tx, "archive_throttle_streak", &format!("{n} {now_ms}"))?;
+        tx.commit()?;
+        Ok(n)
     }
 
     /// Remembers, for every process on this machine, that the archive is rate limiting until then.
@@ -587,6 +718,15 @@ impl Store {
     pub fn requests_since(&self, since: i64) -> Result<i64> {
         self.db.query_row("SELECT count(*) FROM request_log WHERE at >= ?1", [since], |r| r.get(0))
     }
+}
+
+fn get_meta(db: &Connection, key: &str) -> Result<Option<String>> {
+    db.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()
+}
+
+fn set_meta(db: &Connection, key: &str, value: &str) -> Result<()> {
+    db.execute("INSERT INTO meta VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [key, value])?;
+    Ok(())
 }
 
 const COMMENT_COLS: &str = "SELECT id, post_id, parent_id, depth, author, body, score, created, edited, is_op, distinguished, stickied, state FROM comment";
@@ -921,6 +1061,45 @@ pub(crate) mod tests {
         assert!(matches!(b.book_request(50_000, "arctic", "x", PACE, 0).unwrap(), Booking::Slot { send_at_ms: 50_000, .. }));
         drop((a, b));
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn the_search_lane_holds_one_search_and_its_cool_down() {
+        let s = Store::memory().unwrap();
+        let book = |now: u64| s.book_search_with(&|| now, "arctic", "posts/search", PACE, 60_000, 30_000).unwrap();
+        let Booking::Slot { id, send_at_ms: 1_000 } = book(1_000) else { panic!() };
+        // In flight: the next search is not booked, only told when the hold lapses at the latest.
+        assert_eq!(book(2_000), Booking::Queued { until_ms: 31_000 });
+        // An ordinary request is not held by the lane.
+        assert!(matches!(s.book_request(3_000, "arctic", "posts/ids", PACE, 60_000).unwrap(), Booking::Slot { send_at_ms: 3_000, .. }));
+        // Settled by another id: still in flight. Settled by its own: the lane frees at the cool-down.
+        s.search_done(id + 100, 4_000).unwrap();
+        assert!(s.search_in_flight(4_000).unwrap().is_some());
+        s.search_done(id, 25_000).unwrap();
+        assert_eq!(s.search_in_flight(4_000).unwrap(), None);
+        assert!(matches!(book(5_000), Booking::Slot { send_at_ms: 25_000, .. }), "waits out the cool-down");
+        // A later, shorter hold never shortens a longer one; a hold past the caller's patience is Busy.
+        s.search_done(0, 10_000).unwrap();
+        assert_eq!(s.search_free_at().unwrap(), 25_000);
+        s.search_done(0, 200_000).unwrap();
+        assert_eq!(book(100_000), Booking::Busy { free_at_ms: 200_000 });
+        let streak = |bump, at| s.throttle_streak(bump, at, 600_000).unwrap();
+        assert_eq!((streak(true, 1_000), streak(true, 2_000), streak(false, 3_000)), (1, 2, 0));
+        assert_eq!((streak(true, 4_000), streak(true, 5_000), streak(true, 700_000)), (1, 2, 1), "a throttle 10 minutes after the last is the first again");
+    }
+
+    #[test]
+    fn answered_search_ranges_are_kept_for_a_later_run() {
+        let s = Store::memory().unwrap();
+        let slice = |after, before, full, ids: &[&str]| Slice { after, before, page_full: full, ids: ids.iter().map(|i| (*i).to_owned()).collect() };
+        s.save_slice("CreateMod", "aeronautics ", &slice(100, 200, false, &["a", "b"]), 1_000).unwrap();
+        s.save_slice("createmod", "aeronautics", &slice(200, 300, true, &["c"]), 1_000).unwrap();
+        s.save_slice("createmod", "other words", &slice(0, 300, false, &[]), 1_000).unwrap();
+        s.save_slice("createmod", "aeronautics", &slice(0, 100, false, &[]), 10).unwrap();
+        assert_eq!(s.slices("CREATEMOD", " aeronautics", 500).unwrap(), [slice(200, 300, true, &["c"]), slice(100, 200, false, &["a", "b"])]);
+        let mut s = s;
+        s.purge_before(1_001).unwrap();
+        assert!(s.slices("createmod", "aeronautics", 0).unwrap().is_empty(), "purged with the rest of the cache");
     }
 
     #[test]

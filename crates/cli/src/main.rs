@@ -100,6 +100,10 @@ enum Cmd {
         explain: bool,
         #[arg(long)]
         json: bool,
+        /// Seconds the search may take in all, shared between its subreddits. When it runs out, what was found is
+        /// printed with the dates not searched; running the same search again continues from there.
+        #[arg(long, default_value_t = run::DEFAULT_MAX_TIME_S)]
+        max_time: u64,
     },
     /// Suggest which subreddits to search for a topic, from the Reddit URLs a web search found. `-` reads stdin.
     Subs {
@@ -221,17 +225,33 @@ fn main() {
                 }
                 run::subs(&mut ctx, &SubsArgs { topic, urls, offline, nsfw, json })
             }
-            Cmd::Search { query, mut sub, from_urls, after, before, limit, comments, pace, offline, nsfw, explain, json } => {
+            Cmd::Search { query, mut sub, from_urls, after, before, limit, comments, pace, offline, nsfw, explain, json, max_time } => {
                 for name in from_urls.iter().filter_map(|u| reddit_core::ids::subreddit_of(u)) {
                     if !sub.iter().any(|s| s.trim().trim_start_matches("r/").eq_ignore_ascii_case(&name)) {
                         sub.push(name);
                     }
                 }
-                run::search(&mut ctx, &SearchArgs { query, subs: sub, after, before, limit, comments, pace, offline, nsfw, explain, json })
+                run::search(
+                    &mut ctx,
+                    &SearchArgs { query, subs: sub, after, before, limit, comments, pace, offline, nsfw, explain, json, max_time_s: max_time },
+                )
             }
             Cmd::Local { query, limit, pace, nsfw, explain, json } => run::search(
                 &mut ctx,
-                &SearchArgs { query, subs: Vec::new(), after: None, before: None, limit, comments: false, pace, offline: true, nsfw, explain, json },
+                &SearchArgs {
+                    query,
+                    subs: Vec::new(),
+                    after: None,
+                    before: None,
+                    limit,
+                    comments: false,
+                    pace,
+                    offline: true,
+                    nsfw,
+                    explain,
+                    json,
+                    max_time_s: 0,
+                },
             ),
             Cmd::Ui { port } => ui::serve(&mut ctx, port),
             Cmd::Cite { ids } => run::cite(&ctx, &ids),

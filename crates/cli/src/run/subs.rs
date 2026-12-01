@@ -135,7 +135,8 @@ pub fn subs<T: Transport, C: Clock>(ctx: &mut Ctx<T, C>, a: &SubsArgs) -> Result
             }
             match ctx.arctic.subreddits_page(prefix, LOOKUP_PAGE) {
                 Ok((list, rows)) => Some((list, rows >= LOOKUP_PAGE)),
-                Err(Error::TooBroad(_)) => {
+                // A lookup the archive timed out on, or refused at once (its throttle), is skipped; the rest still run.
+                Err(Error::TooBroad(_) | Error::Throttled { .. }) => {
                     timeouts += 1;
                     None
                 }
@@ -533,7 +534,7 @@ mod tests {
             &subargs("coil whine", &["https://www.reddit.com/r/AMDHelp/comments/1xsjnud/a/", "https://www.reddit.com/r/AmdHelppp/comments/1xsjnue/b/"]),
         )
         .unwrap();
-        assert!(out.contains("source: arctic: 3 requests, 1 timed out (subreddits"), "{out}");
+        assert!(out.contains("source: arctic: 2 requests, 1 timed out (subreddits"), "a lookup refused at once is not sent again: {out}");
         assert!(out.contains("r/AmdHelppp  1 subscribers"), "{out}");
         let f = subs(&mut c, &SubsArgs { offline: true, ..subargs("zebra crossing", &[]) }).unwrap_err();
         assert_eq!(f.code, 3);
