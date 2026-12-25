@@ -162,6 +162,26 @@ $("check").addEventListener("click", async () => {
   }
 });
 
+$("stop").addEventListener("click", async () => {
+  $("stop").disabled = true;
+  let res = null;
+  try {
+    res = await fetch("/api/stop", { method: "POST", headers: { "X-Rdt": "1" } });
+  } catch {
+    // Not reachable: it has stopped already.
+  }
+  if (res && !res.ok) {
+    $("stop").disabled = false;
+    $("archive").textContent = "not stopped: " + (await res.text());
+    return;
+  }
+  window.removeEventListener("hashchange", route);
+  for (const b of document.querySelectorAll("button, input")) b.disabled = true;
+  clear($("list"));
+  clear($("view"));
+  $("view").append(el("p", "empty", "The window has stopped. This tab can be closed. To start it again, run: rdt ui"));
+});
+
 window.addEventListener("hashchange", route);
 
 (async () => {

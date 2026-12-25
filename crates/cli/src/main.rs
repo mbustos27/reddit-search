@@ -137,9 +137,13 @@ enum Cmd {
     /// Check that a quote appears word for word in a cached post or comment. Offline.
     VerifyQuote { id: String, quote: String },
     /// Open a read-only window onto the cache in your browser, served on this machine only.
+    /// The page's Stop button or Ctrl+C ends it.
     Ui {
         #[arg(long, default_value_t = ui::DEFAULT_PORT)]
         port: u16,
+        /// Start the window without opening the browser.
+        #[arg(long)]
+        no_open: bool,
     },
     /// Inspect or trim the cache.
     Cache {
@@ -253,7 +257,7 @@ fn main() {
                     max_time_s: 0,
                 },
             ),
-            Cmd::Ui { port } => ui::serve(&mut ctx, port),
+            Cmd::Ui { port, no_open } => ui::serve(&mut ctx, port, (!no_open).then_some(&ui::open_url as &dyn Fn(&str))),
             Cmd::Cite { ids } => run::cite(&ctx, &ids),
             Cmd::VerifyQuote { id, quote } => run::verify_quote(&ctx, &id, &quote),
             Cmd::Cache { cmd } => match cmd {

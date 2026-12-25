@@ -4,6 +4,7 @@
 //! DNS trick); GET only; nothing here writes to the cache or fetches a thread. The one network action is the explicit
 //! "check the archive" button, which makes a single status request. Thread text leaves as JSON and is placed in the
 //! page as text, never as markup; the page may load scripts and styles only from this server.
+//! The one POST is the page's Stop button, which ends the window.
 //!
 //! Known limit: requests are answered one at a time, so a local program that connects and never reads its answer
 //! can stall the window until it disconnects. Nothing outside this machine can connect at all.
@@ -20,6 +21,8 @@ pub const DEFAULT_PORT: u16 = 8779;
 const MAX_URL: usize = 1000;
 /// The header the page's script adds to its own requests.
 pub const PAGE_MARKER: &str = "X-Rdt";
+/// The page's Stop button.
+const STOP: &str = "/api/stop";
 const INDEX: &str = include_str!("ui/index.html");
 const APP_JS: &str = include_str!("ui/app.js");
 const APP_CSS: &str = include_str!("ui/app.css");
@@ -106,7 +109,21 @@ pub fn answer<T: Transport, C: Clock>(ctx: &mut Ctx<T, C>, port: u16, r: &Reques
     if r.url.starts_with("/api/") && !r.from_page {
         return plain(403, "data routes answer only this window's own page");
     }
+    if stops(port, r) {
+        return data(200, &json!({"ok": true}));
+    }
     respond(ctx, port, r.method, r.url, r.host, r.origin)
+}
+
+/// True for the page's own Stop: its marker, and an origin and host that are this window's.
+fn stops(port: u16, r: &Request) -> bool {
+    let me = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    r.method == "POST"
+        && r.url == STOP
+        && r.from_page
+        && !cross_site(r.fetch_site)
+        && r.host.is_some_and(|h| me.iter().any(|m| m.eq_ignore_ascii_case(h)))
+        && r.origin.is_some_and(|o| me.iter().any(|m| o.eq_ignore_ascii_case(&format!("http://{m}"))))
 }
 
 /// Decides the answer once the caller is known to be this window. No sockets here, so every rule is testable.
@@ -203,10 +220,29 @@ fn threads<T: Transport, C: Clock>(ctx: &Ctx<T, C>) -> Result<serde_json::Value,
     Ok(json!({"ok": true, "threads": rows}))
 }
 
-/// Serves until the process is stopped.
-pub fn serve<T: Transport, C: Clock>(ctx: &mut Ctx<T, C>, port: u16) -> Result<String, Fail> {
-    let server = tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| Fail::new(6, format!("cannot listen on 127.0.0.1:{port}: {e}")))?;
-    println!("rdt window: http://127.0.0.1:{port}/  (read-only; Ctrl+C to stop)");
+/// Opens the window's address in the default browser.
+pub fn open_url(url: &str) {
+    if !url.starts_with("http://127.0.0.1:") {
+        return;
+    }
+    #[cfg(windows)]
+    let r = std::process::Command::new("explorer").arg(url).spawn();
+    #[cfg(not(windows))]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    if r.is_err() {
+        println!("Open {url} in your browser.");
+    }
+}
+
+/// Serves until the page's Stop button or Ctrl+C. `open` gets the address once it is listening (None: --no-open).
+pub fn serve<T: Transport, C: Clock>(ctx: &mut Ctx<T, C>, port: u16, open: Option<&dyn Fn(&str)>) -> Result<String, Fail> {
+    let url = format!("http://127.0.0.1:{port}/");
+    let server = tiny_http::Server::http(("127.0.0.1", port))
+        .map_err(|e| Fail::new(6, format!("port {port} on 127.0.0.1 is not available ({e}). If the window is already running, it is at {url}")))?;
+    println!("rdt window: {url}  (read-only; the page's Stop button or Ctrl+C ends it)");
+    if let Some(open) = open {
+        open(&url);
+    }
     for request in server.incoming_requests() {
         // The window may stay open for hours: every request is judged, logged and aged against the time it arrives.
         ctx.now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(ctx.now, |d| d.as_secs() as i64);
@@ -220,6 +256,7 @@ pub fn serve<T: Transport, C: Clock>(ctx: &mut Ctx<T, C>, port: u16) -> Result<S
             fetch_site: fetch_site.as_deref(),
             from_page: header(PAGE_MARKER).is_some(),
         };
+        let stopping = stops(port, &asked);
         let reply = answer(ctx, port, &asked);
         let mut response = tiny_http::Response::from_string(reply.body).with_status_code(reply.status);
         for (name, value) in headers(reply.content_type) {
@@ -228,6 +265,9 @@ pub fn serve<T: Transport, C: Clock>(ctx: &mut Ctx<T, C>, port: u16) -> Result<S
             }
         }
         let _ = request.respond(response);
+        if stopping {
+            return Ok("Window stopped.\n".into());
+        }
     }
     Ok(String::new())
 }
@@ -317,6 +357,58 @@ mod tests {
             assert_eq!(answer(&mut c, 8779, &Request { fetch_site: Some("none"), from_page: false, ..asked(url) }).status, 200, "{url}");
         }
         assert_eq!(answer(&mut c, 8779, &Request { host: Some("evil.example"), ..asked("/api/stats") }).status, 403);
+    }
+
+    #[test]
+    fn stop_answers_only_this_windows_own_page() {
+        let a = arctic();
+        let mut c = ctx(&a);
+        let own = || Request { method: "POST", origin: Some("http://127.0.0.1:8779"), ..asked(STOP) };
+        assert_eq!(answer(&mut c, 8779, &own()).status, 200);
+        assert!(stops(8779, &own()));
+        for bad in [
+            Request { origin: Some("https://evil.example"), ..own() },
+            Request { origin: None, ..own() },
+            Request { from_page: false, ..own() },
+            Request { fetch_site: Some("cross-site"), ..own() },
+            Request { host: Some("evil.example"), ..own() },
+            Request { method: "GET", ..own() },
+        ] {
+            assert!(!stops(8779, &bad));
+            assert_ne!(answer(&mut c, 8779, &bad).status, 200);
+        }
+        assert!(INDEX.contains("id=\"stop\"") && APP_JS.contains(STOP), "the page has the button");
+    }
+
+    /// The stand-in browser presses Stop as soon as it is sent to the page.
+    #[test]
+    fn the_browser_goes_to_the_page_and_stop_ends_the_window() {
+        use std::cell::RefCell;
+        use std::io::{Read, Write};
+        let a = arctic();
+        let mut c = ctx(&a);
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let (seen, client) = (RefCell::new(Vec::new()), RefCell::new(None));
+        let browser = |url: &str| {
+            seen.borrow_mut().push(url.to_string());
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("the port listens before the browser opens");
+            let host = format!("127.0.0.1:{port}");
+            write!(s, "POST {STOP} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n{PAGE_MARKER}: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            *client.borrow_mut() = Some(s);
+        };
+        assert_eq!(serve(&mut c, port, Some(&browser)).unwrap(), "Window stopped.\n");
+        let mut got = String::new();
+        client.borrow_mut().take().unwrap().read_to_string(&mut got).unwrap();
+        assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+        assert_eq!(*seen.borrow(), [format!("http://127.0.0.1:{port}/")]);
+
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = held.local_addr().unwrap().port();
+        let e = serve(&mut c, p, Some(&browser)).unwrap_err();
+        assert!(e.code == 6 && e.message.contains(&format!("already running, it is at http://127.0.0.1:{p}/")), "{}", e.message);
+        assert_eq!(seen.borrow().len(), 1, "no browser when the port is taken");
+        assert!(a.log.borrow().is_empty(), "the archive was not asked");
     }
 
     #[test]

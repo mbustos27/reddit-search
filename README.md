@@ -26,7 +26,7 @@ rdt cite t3_1x5sulf t1_abc123                 # full citations with permalinks
 rdt verify-quote t1_abc123 "exact words"      # is this quote really in the cached text?
 rdt sources                                   # is the archive reachable and current?
 rdt cache stats | check | purge --older-than-days 7 | forget t3_1x5sulf
-rdt ui                                        # read-only window onto the cache, http://127.0.0.1:8779/
+rdt ui                                        # read-only window onto the cache, opens http://127.0.0.1:8779/ (--no-open: without the browser)
 rdt doctor                                    # offline self-check
 ```
 
@@ -38,7 +38,7 @@ Add `--wait` to any command to sit out a rate limit of up to 90 seconds and try 
 
 ## The window
 
-`rdt ui` serves a small page on this machine only (port 8779, `--port` to change) for browsing and searching what is cached: the thread list, full threads with their comment trees, and cache search. It is read-only: it never fetches a thread and never changes the cache. The one network action is the "Check the archive" button, which makes a single status request. It answers only requests addressed to 127.0.0.1 or localhost on its own port, and thread text is placed in the page as text, never as markup. Stop it with Ctrl+C.
+`rdt ui` serves a small page on this machine only (port 8779, `--port` to change) for browsing and searching what is cached: the thread list, full threads with their comment trees, and cache search. It is read-only: it never fetches a thread and never changes the cache. The one network action is the "Check the archive" button, which makes a single status request. It answers only requests addressed to 127.0.0.1 or localhost on its own port, and thread text is placed in the page as text, never as markup. It opens in your browser unless `--no-open`. The Stop button on the page or Ctrl+C ends it.
 
 ## Things to know
 
